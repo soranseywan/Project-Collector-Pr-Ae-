@@ -106,7 +106,7 @@ class FolderSidebar(ctk.CTkFrame):
 
         sorted_info = sorted(
             folder_tree.values(),
-            key=lambda x: (x['path'].count('/'), x['path'].lower())
+            key=lambda x: (x.get('path', '').count('/'), x.get('path', '').lower())
         )
         for info in sorted_info:
             self._add_row(info)

@@ -1,21 +1,21 @@
 """
-prproj_parser.py - Parser for Adobe Premiere Pro (.prproj) project files.
+prproj_parser.py - Production-grade parser for Adobe Premiere Pro (.prproj) project files.
+Based on ShotRemove graph architecture with robust URI decoding and path resolution.
 
 Features:
-- Decompresses gzip/zlib compressed Premiere project files.
-- Builds an Object Reference Graph (XML ElementTree) to trace which media files
-  are used directly in sequences/timelines vs those only imported into bins.
-- Collects absolute & relative file paths, URIs, and basenames.
-- Includes regex fallback to ensure 100% media coverage.
+- Decompresses gzip/zlib compressed Premiere Pro XML.
+- Full URI decoding (unquoting file://, file://localhost/, %20, %3A).
+- Constructs the Sequence-to-Media Object Reference Graph via BFS traversal.
+- Accurately identifies sequence timeline media (USED) and bin/folder unreferenced media (UNUSED).
 """
 
-import gzip
-import os
+import zlib
 import re
+import os
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections import defaultdict, deque
 from pathlib import Path
+from collections import defaultdict, deque
 
 # Media extensions to recognize
 MEDIA_EXTENSIONS = {
@@ -32,20 +32,23 @@ MEDIA_EXTENSIONS = {
     '.tga', '.cr2', '.cr3', '.nef', '.orf', '.rw2', '.raf', '.svg',
     '.cin', '.hdr',
     # Motion Graphics, 3D & Linked Projects
-    '.mogrt', '.aep', '.aepx', '.c4d', '.obj', '.gltf', '.glb', '.fbx'
+    '.mogrt', '.aep', '.aepx', '.c4d', '.obj', '.gltf', '.glb', '.fbx', '.prfpset'
 }
 
-# Tags commonly holding paths
+# Tags that Premiere uses to embed file paths
 _PATH_TAGS = {
-    'ActualMediaFilePath', 'FilePath', 'Path', 'RelativePath',
-    'MediaFilePath', 'OriginalPath', 'FullPath', 'ClipName',
-    'StreamServerFilePath', 'FileName', 'ProjectFilePath'
+    'ActualMediaFilePath', 'FilePath', 'MediaFilePath',
+    'ActualPath', 'ImportedPath', 'OriginalFilePath', 'ClipFilePath',
 }
 
-# Object ID & Reference attributes
-_OID_ATTRS = ('ObjectID', 'ObjectUID', 'NodeID')
-_REF_ATTRS = ('ObjectRef', 'ObjectURef', 'ParentProjectItemRef', 'MasterClipRef')
-_SEQUENCE_TAGS = {'Sequence', 'VideoClip', 'AudioClip', 'TrackItem', 'SubClip'}
+# Plain ObjectID-style attribute names
+_OID_ATTRS = ('ObjectID', 'objectID', 'ObjectUID', 'NodeID')
+
+# Reference-style attribute names
+_REF_ATTRS = ('ObjectRef', 'objectRef', 'NodeRef', 'FileRef', 'MasterClipRef', 'ClipRef')
+
+# Sequence element tags
+_SEQUENCE_TAGS = {'Sequence', 'VideoClip', 'AudioClip', 'TrackItem', 'SubClip', 'Timeline', 'Comp'}
 
 
 def parse_prproj(prproj_path: str) -> dict:
@@ -55,11 +58,12 @@ def parse_prproj(prproj_path: str) -> dict:
     Returns a dict with:
       - project_name: str
       - project_path: str
-      - sequence_paths: set[str]  (Normalized paths used in timelines)
-      - sequence_names: set[str]  (Basenames used in timelines)
+      - sequence_paths: set[str]  (Paths used on active timeline sequences)
+      - sequence_names: set[str]  (Basenames used on active timeline sequences)
       - bin_paths: set[str]       (All media paths imported into project)
       - bin_names: set[str]       (All media basenames imported into project)
-      - raw_paths: set[str]       (Original un-normalized paths as written in project)
+      - all_referenced_paths: set[str]
+      - all_referenced_names: set[str]
       - errors: list[str]
     """
     result = {
@@ -69,7 +73,8 @@ def parse_prproj(prproj_path: str) -> dict:
         'sequence_names': set(),
         'bin_paths': set(),
         'bin_names': set(),
-        'raw_paths': set(),
+        'all_referenced_paths': set(),
+        'all_referenced_names': set(),
         'errors': []
     }
 
@@ -83,38 +88,47 @@ def parse_prproj(prproj_path: str) -> dict:
         result['errors'].append(f"Failed to decompress or read: {prproj_path}")
         return result
 
+    project_dir = Path(prproj_path).parent
+
     # 2. Parse XML ElementTree & Extract Object Graph
     try:
         root = ET.fromstring(xml_text)
-        _extract_graph(root, result, project_dir=Path(prproj_path).parent)
+        _extract_graph(root, result, project_dir)
     except ET.ParseError as e:
         result['errors'].append(f"XML parse error (falling back to regex): {e}")
+        _regex_fallback(xml_text, result, project_dir)
 
-    # 3. Regex Fallback to catch any remaining paths in metadata or custom tags
-    _regex_fallback(xml_text, result, project_dir=Path(prproj_path).parent)
+    result['all_referenced_paths'] = result['sequence_paths'] | result['bin_paths']
+    result['all_referenced_names'] = result['sequence_names'] | result['bin_names']
 
     return result
 
 
 def _decompress(path: str) -> str | None:
-    """Decompress gzip-compressed .prproj or read uncompressed XML."""
-    # Try gzip
-    try:
-        with gzip.open(path, 'rb') as f:
-            data = f.read()
-            return _decode_bytes(data)
-    except Exception:
-        pass
-
-    # Try raw bytes / uncompressed XML
+    """Decompress gzip/zlib compressed .prproj or read uncompressed XML."""
     try:
         with open(path, 'rb') as f:
             data = f.read()
-            return _decode_bytes(data)
-    except Exception:
-        pass
 
-    return None
+        # Try zlib gzip header (16 + MAX_WBITS)
+        try:
+            decompressed = zlib.decompress(data, 16 + zlib.MAX_WBITS)
+            return _decode_bytes(decompressed)
+        except zlib.error:
+            pass
+
+        # Try raw zlib
+        try:
+            decompressed = zlib.decompress(data)
+            return _decode_bytes(decompressed)
+        except zlib.error:
+            pass
+
+        # Try raw bytes / uncompressed XML
+        return _decode_bytes(data)
+
+    except Exception:
+        return None
 
 
 def _decode_bytes(data: bytes) -> str | None:
@@ -127,29 +141,37 @@ def _decode_bytes(data: bytes) -> str | None:
 
 
 def _extract_graph(root: ET.Element, result: dict, project_dir: Path):
-    """Build object graph and BFS resolve sequence media."""
-    obj_paths = defaultdict(set)
-    obj_refs = defaultdict(set)
-    all_doc_paths = set()
+    """
+    1. Build object graph: obj_paths[id] = set of file paths
+                           obj_refs[id]  = set of other IDs this object references
+    2. Collect sequence seed refs
+    3. BFS to find all paths reachable from sequences
+    """
+    obj_paths: dict[str, set] = defaultdict(set)
+    obj_refs: dict[str, set] = defaultdict(set)
+    all_doc_paths: set[str] = set()
 
     _build_object_graph(root, obj_paths, obj_refs, all_doc_paths, project_dir)
 
-    # Collect seeds from Sequence nodes
-    sequence_seeds = set()
+    # Collect all IDs/refs found inside or directly referenced by sequences
+    sequence_seeds: set[str] = set()
     _collect_sequence_seeds(root, sequence_seeds)
 
-    # Resolve paths reachable from sequences via BFS
+    # BFS: resolve seeds -> file paths reachable from sequence timelines
     sequence_paths = _bfs_resolve(sequence_seeds, obj_paths, obj_refs, max_depth=16)
 
     for raw_path in all_doc_paths:
         norm = _norm(raw_path)
-        result['raw_paths'].add(raw_path)
-        result['bin_paths'].add(norm)
-        result['bin_names'].add(_basename(norm))
+        base = _basename(norm)
+        if base and '.' in base:
+            result['bin_paths'].add(norm)
+            result['bin_names'].add(base)
 
     for norm in sequence_paths:
-        result['sequence_paths'].add(norm)
-        result['sequence_names'].add(_basename(norm))
+        base = _basename(norm)
+        if base and '.' in base:
+            result['sequence_paths'].add(norm)
+            result['sequence_names'].add(base)
 
 
 def _build_object_graph(
@@ -159,20 +181,23 @@ def _build_object_graph(
     all_doc_paths: set,
     project_dir: Path
 ):
-    stack = [(root, None)]
+    stack: list[tuple[ET.Element, str | None]] = [(root, None)]
 
     while stack:
         elem, parent_oid = stack.pop()
         tag = _tag(elem)
         has_children = len(elem) > 0
 
-        my_oid = None
+        # Step 1: Determine this element's own ObjectID
+        my_oid: str | None = None
+
         for attr in _OID_ATTRS:
             val = elem.get(attr)
             if val:
                 my_oid = val
                 break
 
+        # ObjectURef: definition if element has children; reference otherwise
         if my_oid is None:
             uref = elem.get('ObjectURef')
             if uref:
@@ -184,28 +209,31 @@ def _build_object_graph(
 
         current_oid = my_oid or parent_oid
 
+        # Step 2: Collect ObjectRef-style references
         for attr in _REF_ATTRS:
             ref = elem.get(attr)
             if ref and current_oid and ref != current_oid:
                 obj_refs[current_oid].add(ref)
 
+        # Step 3: Check for file paths
         text = (elem.text or '').strip()
-        if (tag in _PATH_TAGS or _is_media_path(text)) and text and _is_media_path(text):
-            resolved = _clean_and_resolve_path(text, project_dir)
-            if resolved:
-                all_doc_paths.add(resolved)
+        if tag in _PATH_TAGS and text and _is_media_path(text):
+            cleaned = _clean_and_resolve_path(text, project_dir)
+            if cleaned:
+                all_doc_paths.add(cleaned)
                 if current_oid:
-                    obj_paths[current_oid].add(_norm(resolved))
+                    obj_paths[current_oid].add(_norm(cleaned))
 
         for attr_val in elem.attrib.values():
             attr_val = attr_val.strip()
             if _is_media_path(attr_val):
-                resolved = _clean_and_resolve_path(attr_val, project_dir)
-                if resolved:
-                    all_doc_paths.add(resolved)
+                cleaned = _clean_and_resolve_path(attr_val, project_dir)
+                if cleaned:
+                    all_doc_paths.add(cleaned)
                     if current_oid:
-                        obj_paths[current_oid].add(_norm(resolved))
+                        obj_paths[current_oid].add(_norm(cleaned))
 
+        # Step 4: Push children
         for child in reversed(list(elem)):
             stack.append((child, current_oid))
 
@@ -231,11 +259,11 @@ def _bfs_resolve(
     seeds: set[str],
     obj_paths: dict[str, set],
     obj_refs: dict[str, set],
-    max_depth: int = 16
+    max_depth: int = 16,
 ) -> set[str]:
-    found = set()
-    visited = set()
-    queue = deque(seeds)
+    found: set[str] = set()
+    visited: set[str] = set()
+    queue: deque = deque(seeds)
 
     depth = 0
     cur_level = len(queue)
@@ -270,35 +298,47 @@ def _regex_fallback(xml_text: str, result: dict, project_dir: Path):
     for m in pattern.finditer(xml_text):
         path = m.group(0).strip().rstrip('/<>"\'')
         if _is_media_path(path):
-            resolved = _clean_and_resolve_path(path, project_dir)
-            if resolved:
-                norm = _norm(resolved)
-                result['raw_paths'].add(resolved)
-                result['bin_paths'].add(norm)
-                result['bin_names'].add(_basename(norm))
+            cleaned = _clean_and_resolve_path(path, project_dir)
+            if cleaned:
+                norm = _norm(cleaned)
+                base = _basename(norm)
+                if base and '.' in base:
+                    result['bin_paths'].add(norm)
+                    result['bin_names'].add(base)
 
 
 def _clean_and_resolve_path(path_str: str, project_dir: Path) -> str | None:
-    """Clean URI prefixes (file://) and resolve relative paths."""
-    s = path_str.strip()
-    if s.startswith('file://localhost/'):
-        s = s[len('file://localhost/'):]
-    elif s.startswith('file:///'):
-        s = s[len('file:///'):]
-    elif s.startswith('file://'):
-        s = s[len('file://'):]
+    s = path_str.strip(' \t\r\n"\'<>')
+    if not s:
+        return None
 
-    s = urllib.parse.unquote(s)
+    # Unquote URI
+    if s.startswith('file://'):
+        s = urllib.parse.unquote(s)
+        if s.startswith('file:///'):
+            s = s[8:]
+        elif s.startswith('file://localhost/'):
+            s = s[17:]
+        elif s.startswith('file://'):
+            s = s[7:]
+    else:
+        s = urllib.parse.unquote(s)
+
     s = s.replace('\\', '/')
 
+    # Clean drive letter
+    drive_match = re.search(r'[A-Za-z]:[/\\]', s)
+    if drive_match:
+        s = s[drive_match.start():]
+        s = s.replace('\\', '/')
+
     p = Path(s)
-    if not p.is_absolute():
+    if not p.is_absolute() and project_dir:
         try:
             p = (project_dir / p).resolve()
             s = str(p).replace('\\', '/')
         except Exception:
             pass
-
     return s
 
 
@@ -318,5 +358,7 @@ def _basename(norm_path: str) -> str:
 def _is_media_path(text: str) -> bool:
     if not text or len(text) < 4 or '\n' in text or len(text) > 2000:
         return False
-    suffix = Path(text.strip().rstrip('/\\')).suffix.lower()
+    # Unquote first to check extension accurately
+    unquoted = urllib.parse.unquote(text.strip().rstrip('/\\'))
+    suffix = Path(unquoted).suffix.lower()
     return suffix in MEDIA_EXTENSIONS

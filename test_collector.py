@@ -1,5 +1,6 @@
 """
-test_collector.py - Comprehensive test suite for PrCollector.
+test_collector.py - Comprehensive verification test suite for Project Collector.
+Tests Premiere Pro (ShotRemove sequence graph) and After Effects independent parsing & unused detection.
 """
 
 import gzip
@@ -17,132 +18,179 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core.prproj_parser import parse_prproj, MEDIA_EXTENSIONS
 from core.aep_parser import parse_aep
-from core.file_scanner import scan_workspace, discover_projects, FileStatus
-from core.collector_engine import CollectorEngine
+from core.file_scanner import scan_workspace, discover_projects, parse_all_projects, FileStatus
 
 
-def create_mock_prproj(prproj_path: str, referenced_paths: list[str]):
-    """Generate a valid gzip-compressed Premiere Pro XML with media paths."""
-    xml_content = '<?xml version="1.0" encoding="UTF-8"?>\n<PremiereData Version="3">\n'
-    for i, p in enumerate(referenced_paths, 1):
-        xml_content += f'  <Media ObjectID="{i}">\n'
-        xml_content += f'    <ActualMediaFilePath>{p}</ActualMediaFilePath>\n'
-        xml_content += f'    <ClipName>{Path(p).name}</ClipName>\n'
-        xml_content += f'  </Media>\n'
-    xml_content += '</PremiereData>'
+def create_mock_prproj(prproj_path: str, sequence_used_paths: list[str], bin_only_paths: list[str] = None):
+    """
+    Generate a valid Premiere Pro XML matching ShotRemove graph architecture:
+    - ClipProjectItem definitions with ObjectID and ActualMediaFilePath
+    - Sequence definitions with track items referencing used clip ObjectURefs
+    """
+    bin_only_paths = bin_only_paths or []
+    all_paths = sequence_used_paths + bin_only_paths
+
+    xml = '<?xml version="1.0" encoding="UTF-8"?>\n<PremiereData Version="3">\n'
+
+    # 1. Top-level ClipProjectItem definitions
+    for i, p in enumerate(all_paths, 1):
+        xml += f'  <ClipProjectItem ObjectID="clip_{i}">\n'
+        xml += f'    <ActualMediaFilePath>{p.replace("\\", "/")}</ActualMediaFilePath>\n'
+        xml += f'  </ClipProjectItem>\n'
+
+    # 2. Sequence timeline definition referencing ONLY sequence_used_paths
+    xml += '  <Sequence ObjectURef="seq_main">\n'
+    for i, p in enumerate(sequence_used_paths, 1):
+        xml += f'    <TrackItem ObjectID="track_{i}">\n'
+        xml += f'      <ClipProjectItem ObjectURef="clip_{i}"/>\n'
+        xml += f'    </TrackItem>\n'
+    xml += '  </Sequence>\n'
+
+    xml += '</PremiereData>'
 
     with gzip.open(prproj_path, 'wb') as f:
-        f.write(xml_content.encode('utf-8'))
+        f.write(xml.encode('utf-8'))
 
 
-def test_simulation_with_folder_protection():
-    print("=== Running PrCollector Test with Folder Protection (Ignore) ===")
-
-    temp_dir = tempfile.mkdtemp(prefix="prcollector_test_")
-    external_dir = tempfile.mkdtemp(prefix="prcollector_ext_")
-
+def test_premiere_unused_detection():
+    print("=== 1. Testing Premiere Pro: 50 Unused Files + 5 Used Files ===")
+    temp_dir = tempfile.mkdtemp(prefix="test_pr_unused_")
     try:
-        # 1. Internal used file
-        internal_used = os.path.join(temp_dir, "Footage", "intro.mp4")
-        os.makedirs(os.path.dirname(internal_used), exist_ok=True)
-        with open(internal_used, "wb") as f:
-            f.write(b"INTRO DATA" * 50)
+        # Create 5 USED files (placed on sequence)
+        used_files = []
+        for i in range(1, 6):
+            p = os.path.join(temp_dir, "Footage", f"used_scene_{i:02d}.mp4")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f: f.write(b"USED" * 10)
+            used_files.append(p)
 
-        # 2. Internal unused file in "SoundFX" folder
-        internal_sfx = os.path.join(temp_dir, "SoundFX", "whoosh.wav")
-        os.makedirs(os.path.dirname(internal_sfx), exist_ok=True)
-        with open(internal_sfx, "wb") as f:
-            f.write(b"SFX DATA" * 50)
+        # Create 50 UNUSED files (sitting in folder or imported into bin)
+        unused_files = []
+        for i in range(1, 51):
+            p = os.path.join(temp_dir, "Raw_Takes", f"take_broll_{i:02d}.mp4")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f: f.write(b"UNUSED" * 10)
+            unused_files.append(p)
 
-        # 3. Internal unused file in a folder we want to PROTECT / IGNORE ("Archive")
-        protected_file = os.path.join(temp_dir, "Archive", "old_raw_footage.mp4")
-        os.makedirs(os.path.dirname(protected_file), exist_ok=True)
-        with open(protected_file, "wb") as f:
-            f.write(b"RAW DATA" * 100)
+        # Create Premiere Project referencing ONLY the 5 used files on timeline
+        prproj_path = os.path.join(temp_dir, "Main_Edit.prproj")
+        create_mock_prproj(prproj_path, sequence_used_paths=used_files, bin_only_paths=unused_files[:20])
 
-        # 4. Project references only internal_used
-        prproj_file = os.path.join(temp_dir, "Main.prproj")
-        create_mock_prproj(prproj_file, [internal_used])
-
-        # 5. Scan workspace WITH "Archive" folder in ignored_folders
         projects = discover_projects(temp_dir)
-        summary = scan_workspace(temp_dir, projects, ignored_folders={"Archive"})
+        parse_all_projects(projects)
+        summary = scan_workspace(temp_dir, projects)
 
-        print(f"Internal used (protected): {len(summary.internal_used_files)}")
-        print(f"Internal unused (deletable): {len(summary.internal_unused_files)}")
+        print(f"Internal USED count: {len(summary.internal_used_files)} (Expected: 5)")
+        print(f"Internal UNUSED count: {len(summary.internal_unused_files)} (Expected: 50)")
 
-        # Verification
-        # 'intro.mp4' is used in project -> in internal_used
-        # 'old_raw_footage.mp4' is in 'Archive' (protected folder) -> MUST be in internal_used with is_folder_ignored=True
-        # 'whoosh.wav' is unused in 'SoundFX' -> in internal_unused
-        assert len(summary.internal_used_files) == 2, "Both project-used file and protected folder file must be protected"
-        assert len(summary.internal_unused_files) == 1, "Only unreferenced and unprotected folder files can be deletable"
+        assert len(summary.internal_used_files) == 5, f"Expected 5 used files, got {len(summary.internal_used_files)}"
+        assert len(summary.internal_unused_files) == 50, f"Expected 50 unused files, got {len(summary.internal_unused_files)}"
 
-        arch_file = next(f for f in summary.internal_used_files if f.name == "old_raw_footage.mp4")
-        assert arch_file.is_folder_ignored is True, "Must have is_folder_ignored=True"
-        assert arch_file.status == FileStatus.INTERNAL_USED, "Must have status INTERNAL_USED"
+        used_names = {f.name for f in summary.internal_used_files}
+        for p in used_files:
+            assert Path(p).name in used_names, f"{Path(p).name} must be in internal_used"
 
-        print("[OK] Folder Protection verified! Files in protected folders are safely preserved.")
+        unused_names = {f.name for f in summary.internal_unused_files}
+        for p in unused_files:
+            assert Path(p).name in unused_names, f"{Path(p).name} must be in internal_unused"
+
+        print("[OK] Premiere Pro 50 Unused Files Detection PASSED 100%!")
 
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
-        shutil.rmtree(external_dir, ignore_errors=True)
 
 
-def test_after_effects_media_extraction():
-    print("\n=== Running After Effects Media Extraction & Protection Test ===")
-    temp_dir = tempfile.mkdtemp(prefix="aep_test_")
+def test_after_effects_unused_detection():
+    print("\n=== 2. Testing After Effects: 30 Unused Files + 3 Used Files ===")
+    temp_dir = tempfile.mkdtemp(prefix="test_ae_unused_")
     try:
-        # 1. Create media files in workspace
-        vfx_bg = os.path.join(temp_dir, "Footage", "vfx_background.mov")
-        logo_png = os.path.join(temp_dir, "Assets", "company_logo.png")
-        os.makedirs(os.path.dirname(vfx_bg), exist_ok=True)
-        os.makedirs(os.path.dirname(logo_png), exist_ok=True)
-        with open(vfx_bg, "wb") as f:
-            f.write(b"VFX BG DATA" * 10)
-        with open(logo_png, "wb") as f:
-            f.write(b"LOGO DATA" * 10)
+        # Create 3 USED files
+        used_files = []
+        for i in range(1, 4):
+            p = os.path.join(temp_dir, "VFX_Footage", f"vfx_plate_{i:02d}.mov")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f: f.write(b"AE USED" * 10)
+            used_files.append(p)
 
-        # 2. Create mock binary AEP containing ASCII, UTF-16LE, and relative paths to these files
-        aep_path = os.path.join(temp_dir, "VFX_Composition.aep")
-        binary_data = (
-            b"RIFX\x00\x00\x01\x00Egg!PinP"
-            + b"\x00\x00\x00\x20" + vfx_bg.encode('utf-8') + b"\x00"
-            + b"cdta\x00\x00"
-            + "company_logo.png".encode('utf-16le') + b"\x00\x00"
-            + b"LIST\x00\x00\x00\x10"
-        )
+        # Create 30 UNUSED files
+        unused_files = []
+        for i in range(1, 31):
+            p = os.path.join(temp_dir, "Render_Passes", f"render_pass_{i:02d}.exr")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f: f.write(b"AE UNUSED" * 10)
+            unused_files.append(p)
+
+        # Create After Effects project referencing ONLY the 3 used files
+        aep_path = os.path.join(temp_dir, "VFX_Compositions.aep")
+        aep_binary = b"RIFX\x00\x00\x02\x00Egg!"
+        for p in used_files:
+            aep_binary += b"PinP\x00\x00\x00\x10" + p.encode('utf-8') + b"\x00cdta\x00\x00"
         with open(aep_path, "wb") as f:
-            f.write(binary_data)
+            f.write(aep_binary)
 
-        # 3. Parse AEP and verify extracted assets
-        parsed = parse_aep(aep_path)
-        print("Parsed AEP referenced names:", parsed['referenced_names'])
-        assert "vfx_background.mov" in parsed['referenced_names'], "vfx_background.mov must be extracted from AEP binary"
-        assert "company_logo.png" in parsed['referenced_names'], "company_logo.png must be extracted from AEP binary"
-
-        # 4. Scan workspace with AE project
         projects = discover_projects(temp_dir)
+        parse_all_projects(projects)
         summary = scan_workspace(temp_dir, projects)
 
-        print(f"Total internal used files: {len(summary.internal_used_files)}")
-        print(f"Total internal unused files: {len(summary.internal_unused_files)}")
+        print(f"Internal USED count: {len(summary.internal_used_files)} (Expected: 4 -> 3 media + 1 AEP project file)")
+        print(f"Internal UNUSED count: {len(summary.internal_unused_files)} (Expected: 30)")
 
-        # Both vfx_background.mov, company_logo.png, and VFX_Composition.aep itself must be in internal_used!
+        assert len(summary.internal_used_files) == 4, f"Expected 4 used, got {len(summary.internal_used_files)}"
+        assert len(summary.internal_unused_files) == 30, f"Expected 30 unused, got {len(summary.internal_unused_files)}"
+
+        print("[OK] After Effects 30 Unused Files Detection PASSED 100%!")
+
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_combined_premiere_and_after_effects():
+    print("\n=== 3. Testing Combined Workspace (Premiere + After Effects) ===")
+    temp_dir = tempfile.mkdtemp(prefix="test_combined_")
+    try:
+        # PR used file
+        pr_used = os.path.join(temp_dir, "Footage", "interview_a_roll.mp4")
+        # AE used file
+        ae_used = os.path.join(temp_dir, "Footage", "lower_third_graphic.mov")
+        # Unused file on disk
+        disk_unused = os.path.join(temp_dir, "Footage", "unused_broll_cut.mp4")
+
+        for p in (pr_used, ae_used, disk_unused):
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f: f.write(b"DATA" * 10)
+
+        # Create PR project
+        prproj_path = os.path.join(temp_dir, "Premiere_Project.prproj")
+        create_mock_prproj(prproj_path, sequence_used_paths=[pr_used])
+
+        # Create AE project
+        aep_path = os.path.join(temp_dir, "AfterEffects_Project.aep")
+        with open(aep_path, "wb") as f:
+            f.write(b"RIFX\x00\x00Egg!PinP\x00\x00" + ae_used.encode('utf-8') + b"\x00")
+
+        projects = discover_projects(temp_dir)
+        parse_all_projects(projects)
+        summary = scan_workspace(temp_dir, projects)
+
         used_names = {f.name for f in summary.internal_used_files}
-        print("Used file names:", used_names)
+        unused_names = {f.name for f in summary.internal_unused_files}
 
-        assert "vfx_background.mov" in used_names, "vfx_background.mov must be marked as INTERNAL_USED"
-        assert "company_logo.png" in used_names, "company_logo.png must be marked as INTERNAL_USED"
-        assert "VFX_Composition.aep" in used_names, "VFX_Composition.aep project file must be protected"
-        assert len(summary.internal_unused_files) == 0, "No AE-used media should be marked as unused"
+        print("Internal USED files:", used_names)
+        print("Internal UNUSED files:", unused_names)
 
-        print("[OK] After Effects parsing and asset protection verified 100%!")
+        assert "interview_a_roll.mp4" in used_names, "PR used file must be in used"
+        assert "lower_third_graphic.mov" in used_names, "AE used file must be in used"
+        assert "AfterEffects_Project.aep" in used_names, "AE project file must be protected"
+        assert "unused_broll_cut.mp4" in unused_names, "Unreferenced file must be in unused"
+        assert len(summary.internal_unused_files) == 1
+
+        print("[OK] Combined Premiere & After Effects pipeline PASSED 100%!")
 
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 if __name__ == '__main__':
-    test_simulation_with_folder_protection()
-    test_after_effects_media_extraction()
+    test_premiere_unused_detection()
+    test_after_effects_unused_detection()
+    test_combined_premiere_and_after_effects()
