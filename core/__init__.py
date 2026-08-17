@@ -1,0 +1,3 @@
+"""
+PrCollector Core Module
+"""
