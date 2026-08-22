@@ -77,6 +77,25 @@ class MediaFile:
     duplicate_of: str = ""
     is_folder_ignored: bool = False
 
+    def __post_init__(self):
+        # Auto-detect proxy status from filename, folder, or relative path
+        if not self.is_proxy:
+            n = self.name.lower()
+            f = self.folder.lower()
+            r = self.rel_path.lower()
+            if any(p in n for p in ('_proxy', '-proxy', '.proxy', 'proxy_', '_prx', 'proxies')) or \
+               any(p in f for p in ('proxy', 'proxies', 'prx')) or \
+               any(p in r for p in ('/proxy/', '\\proxy\\', '/proxies/', '\\proxies\\')) or \
+               'proxy' in n:
+                self.is_proxy = True
+
+    @property
+    def type_display(self) -> str:
+        """Friendly type display, showing '⚡ Proxy' if proxy file."""
+        if self.is_proxy:
+            return "⚡ Proxy"
+        return self.media_type
+
     @property
     def size_display(self) -> str:
         return _bytes_display(self.size_bytes)

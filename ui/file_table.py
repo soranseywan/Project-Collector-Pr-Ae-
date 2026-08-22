@@ -205,7 +205,7 @@ class FileTableView(ctk.CTkFrame):
                     mf.name,
                     mf.folder,
                     target_str,
-                    mf.media_type,
+                    mf.type_display,
                     mf.size_display,
                     proj_str
                 ),

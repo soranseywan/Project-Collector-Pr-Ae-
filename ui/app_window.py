@@ -94,15 +94,66 @@ class PrCollectorApp(ctk.CTk):
         self._build_main_screen()
 
         # Keyboard shortcuts
-        self.bind('<Control-a>', lambda e: self._shortcut_select_all())
-        self.bind('<Control-A>', lambda e: self._shortcut_select_all())
-        self.bind('<Control-o>', lambda e: self._go_to_drop_screen())
-        self.bind('<Control-n>', lambda e: self._go_to_drop_screen())
-        self.bind('<F5>', lambda e: self.start_scan(self.root_folder))
-        self.bind('<space>', lambda e: self._on_space_pressed(e))
+        self._bind_keyboard_shortcuts()
 
         # Setup Drag and Drop
         self.after(200, self._setup_dnd)
+
+    def _bind_keyboard_shortcuts(self):
+        """Bind global shortcuts reliably across all keyboard layouts and focus states."""
+        def _on_key(event):
+            kc = event.keycode
+            char = event.char
+            ks = str(getattr(event, 'keysym', '')).lower()
+            state = event.state
+
+            is_ctrl = (state & 4 != 0) or (state & 0x20000 != 0) or char in ('\x01', '\x0f', '\x0e', '\x18')
+
+            # F5 Key (Refresh scan)
+            if kc == 116 or ks == 'f5':
+                if self.root_folder:
+                    self.start_scan(self.root_folder)
+                return "break"
+
+            if is_ctrl or char in ('\x01', '\x0f', '\x0e', '\x18'):
+                focused = self.focus_get()
+                is_entry_focused = focused and isinstance(focused, (tk.Entry, tk.Text, ctk.CTkEntry))
+
+                # Ctrl + A (Select All)
+                if kc == 65 or char == '\x01' or ks in ('a', 'select_all'):
+                    if is_entry_focused:
+                        return
+                    self._shortcut_select_all()
+                    return "break"
+
+                # Ctrl + X (Cut text in entry fields, or Open New Project folder dialog if not editing)
+                if kc == 88 or char == '\x18' or ks == 'x':
+                    if is_entry_focused:
+                        return
+                    self._browse_folder()
+                    return "break"
+
+                # Ctrl + N (Import New Project Folder)
+                if kc == 78 or char == '\x0e' or ks == 'n':
+                    self._browse_folder()
+                    return "break"
+
+                # Ctrl + O (Go back to Start / Drop Screen)
+                if kc == 79 or char == '\x0f' or ks == 'o':
+                    self._go_to_drop_screen()
+                    return "break"
+
+        self.bind_all('<Key>', _on_key)
+        self.bind_all('<Control-a>', lambda e: (self._shortcut_select_all(), "break")[1])
+        self.bind_all('<Control-A>', lambda e: (self._shortcut_select_all(), "break")[1])
+        self.bind_all('<Control-x>', lambda e: (self._browse_folder() if not isinstance(self.focus_get(), (tk.Entry, tk.Text, ctk.CTkEntry)) else None, "break" if not isinstance(self.focus_get(), (tk.Entry, tk.Text, ctk.CTkEntry)) else None)[1])
+        self.bind_all('<Control-X>', lambda e: (self._browse_folder() if not isinstance(self.focus_get(), (tk.Entry, tk.Text, ctk.CTkEntry)) else None, "break" if not isinstance(self.focus_get(), (tk.Entry, tk.Text, ctk.CTkEntry)) else None)[1])
+        self.bind_all('<Control-n>', lambda e: (self._browse_folder(), "break")[1])
+        self.bind_all('<Control-N>', lambda e: (self._browse_folder(), "break")[1])
+        self.bind_all('<Control-o>', lambda e: (self._go_to_drop_screen(), "break")[1])
+        self.bind_all('<Control-O>', lambda e: (self._go_to_drop_screen(), "break")[1])
+        self.bind_all('<F5>',        lambda e: (self.start_scan(self.root_folder) if self.root_folder else None, "break")[1])
+        self.bind_all('<space>',     lambda e: self._on_space_pressed(e))
 
     def _setup_dnd(self):
         if HAS_WINDND:

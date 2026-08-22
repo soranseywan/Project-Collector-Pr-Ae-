@@ -48,7 +48,7 @@ _OID_ATTRS = ('ObjectID', 'objectID', 'ObjectUID', 'NodeID')
 _REF_ATTRS = ('ObjectRef', 'objectRef', 'NodeRef', 'FileRef', 'MasterClipRef', 'ClipRef')
 
 # Sequence element tags
-_SEQUENCE_TAGS = {'Sequence', 'VideoClip', 'AudioClip', 'TrackItem', 'SubClip', 'Timeline', 'Comp'}
+_SEQUENCE_TAGS = {'Sequence', 'Timeline', 'Comp', 'SequenceItem', 'SequenceDataBlock'}
 
 
 def parse_prproj(prproj_path: str) -> dict:

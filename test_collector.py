@@ -145,46 +145,73 @@ def test_after_effects_unused_detection():
 
 
 def test_combined_premiere_and_after_effects():
-    print("\n=== 3. Testing Combined Workspace (Premiere + After Effects) ===")
+    print("\n=== 3. Testing Combined Workspace (Premiere + After Effects Complete Isolation) ===")
     temp_dir = tempfile.mkdtemp(prefix="test_combined_")
     try:
-        # PR used file
-        pr_used = os.path.join(temp_dir, "Footage", "interview_a_roll.mp4")
-        # AE used file
-        ae_used = os.path.join(temp_dir, "Footage", "lower_third_graphic.mov")
-        # Unused file on disk
-        disk_unused = os.path.join(temp_dir, "Footage", "unused_broll_cut.mp4")
+        # 1. File used ONLY in Premiere (on timeline)
+        pr_only_used = os.path.join(temp_dir, "Footage", "pr_timeline_clip.mp4")
+        # 2. File used ONLY in After Effects (in comp)
+        ae_only_used = os.path.join(temp_dir, "Footage", "ae_comp_graphic.mov")
+        # 3. File used in BOTH Premiere and After Effects
+        both_used = os.path.join(temp_dir, "Footage", "shared_background.png")
+        # 4. File in Premiere BIN ONLY (not on sequence, not in AE) -> MUST BE UNUSED
+        pr_bin_unused = os.path.join(temp_dir, "Footage", "pr_bin_only_unused.mp4")
+        # 5. File sitting on disk (never imported anywhere) -> MUST BE UNUSED
+        disk_unused = os.path.join(temp_dir, "Raw_Folder", "unimported_trash.mp4")
 
-        for p in (pr_used, ae_used, disk_unused):
+        for p in (pr_only_used, ae_only_used, both_used, pr_bin_unused, disk_unused):
             os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, "wb") as f: f.write(b"DATA" * 10)
+            with open(p, "wb") as f: f.write(b"MEDIA_DATA" * 10)
 
         # Create PR project
-        prproj_path = os.path.join(temp_dir, "Premiere_Project.prproj")
-        create_mock_prproj(prproj_path, sequence_used_paths=[pr_used])
+        prproj_path = os.path.join(temp_dir, "Main_Edit.prproj")
+        create_mock_prproj(
+            prproj_path,
+            sequence_used_paths=[pr_only_used, both_used],
+            bin_only_paths=[pr_bin_unused]
+        )
 
         # Create AE project
-        aep_path = os.path.join(temp_dir, "AfterEffects_Project.aep")
+        aep_path = os.path.join(temp_dir, "VFX_Motion.aep")
+        aep_binary = b"RIFX\x00\x00\x02\x00Egg!"
+        for p in (ae_only_used, both_used):
+            aep_binary += b"PinP\x00\x00\x00\x10" + p.encode('utf-8') + b"\x00cdta\x00\x00"
         with open(aep_path, "wb") as f:
-            f.write(b"RIFX\x00\x00Egg!PinP\x00\x00" + ae_used.encode('utf-8') + b"\x00")
+            f.write(aep_binary)
 
         projects = discover_projects(temp_dir)
         parse_all_projects(projects)
         summary = scan_workspace(temp_dir, projects)
 
-        used_names = {f.name for f in summary.internal_used_files}
+        used_map = {f.name: f.used_by_projects for f in summary.internal_used_files}
         unused_names = {f.name for f in summary.internal_unused_files}
 
-        print("Internal USED files:", used_names)
-        print("Internal UNUSED files:", unused_names)
+        print("Internal USED files and attributions:")
+        for name, projs in used_map.items():
+            print(f"  [PROTECTED] {name:<25} -> {projs}")
 
-        assert "interview_a_roll.mp4" in used_names, "PR used file must be in used"
-        assert "lower_third_graphic.mov" in used_names, "AE used file must be in used"
-        assert "AfterEffects_Project.aep" in used_names, "AE project file must be protected"
-        assert "unused_broll_cut.mp4" in unused_names, "Unreferenced file must be in unused"
-        assert len(summary.internal_unused_files) == 1
+        print("Internal UNUSED files:")
+        for name in sorted(unused_names):
+            print(f"  [DELETABLE] {name}")
 
-        print("[OK] Combined Premiere & After Effects pipeline PASSED 100%!")
+        # Assertions
+        assert "pr_timeline_clip.mp4" in used_map, "PR-only clip must be PROTECTED"
+        assert "Main_Edit.prproj" in used_map["pr_timeline_clip.mp4"]
+
+        assert "ae_comp_graphic.mov" in used_map, "AE-only clip must be PROTECTED"
+        assert "VFX_Motion.aep" in used_map["ae_comp_graphic.mov"]
+
+        assert "shared_background.png" in used_map, "Shared clip must be PROTECTED by BOTH"
+        assert "Main_Edit.prproj" in used_map["shared_background.png"]
+        assert "VFX_Motion.aep" in used_map["shared_background.png"]
+
+        assert "VFX_Motion.aep" in used_map, "AE project file itself must be PROTECTED"
+
+        assert "pr_bin_only_unused.mp4" in unused_names, "Bin-only unreferenced clip MUST be UNUSED"
+        assert "unimported_trash.mp4" in unused_names, "Unimported clip MUST be UNUSED"
+        assert len(unused_names) == 2, f"Expected exactly 2 unused files, got {len(unused_names)}"
+
+        print("\n[OK] Combined Premiere & After Effects pipeline PASSED 100% with Full Isolation & Attributions!")
 
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -194,3 +221,4 @@ if __name__ == '__main__':
     test_premiere_unused_detection()
     test_after_effects_unused_detection()
     test_combined_premiere_and_after_effects()
+
